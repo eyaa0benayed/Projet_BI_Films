@@ -1,148 +1,318 @@
-import streamlit as st
-import pandas as pd
-import psycopg2
-import os
-import plotly.express as px
+"""Interface graphique d'automatisation du processus BI (Streamlit).
 
-# Import de vos modules existants
+Aucune logique métier ici : l'interface pilote etl.py, olap.py,
+tableau_de_bord.py et ml.py.
+"""
+import os
+import time
+from dataclasses import replace
+from datetime import datetime
+
+import pandas as pd
+import plotly.express as px
+import psycopg2
+import streamlit as st
+
 import etl
+import ml
 import olap
 import tableau_de_bord
-import ml
 
-# Configuration de la page Streamlit
 st.set_page_config(page_title="Interface BI - Films", layout="wide")
-
 st.title("🎬 Automatisation du processus BI")
 
-# --- Barre latérale : Configuration ---
+
+def message_erreur(e):
+    """Traduit une exception en message compréhensible par le décideur."""
+    if isinstance(e, UnicodeDecodeError):
+        return ("connexion refusée : vérifiez le mot de passe, le port "
+                "et le nom de la base.")
+    if isinstance(e, FileNotFoundError):
+        return f"fichier introuvable : {getattr(e, 'filename', None) or chemin_fichier}"
+    return str(e)
+
+
+# ------------------------------------------------ 1. Configuration PostgreSQL
 st.sidebar.header("1. Configuration PostgreSQL")
 host = st.sidebar.text_input("Hôte", "localhost")
 port = st.sidebar.number_input("Port", 1, 65535, 5433)
 dbname = st.sidebar.text_input("Base", "films_dw")
 user = st.sidebar.text_input("Utilisateur", "postgres")
 password = st.sidebar.text_input("Mot de passe", type="password")
+params_bd = {"host": host, "port": port, "dbname": dbname,
+             "user": user, "password": password}
 
-params_bd = {"host": host, "port": port, "dbname": dbname, "user": user, "password": password}
+
+def tester_connexion():
+    psycopg2.connect(client_encoding="utf8", connect_timeout=5, **params_bd).close()
+
 
 if st.sidebar.button("Tester la connexion"):
     try:
-        conn = psycopg2.connect(client_encoding="utf8", connect_timeout=5, **params_bd)
-        conn.close()
+        tester_connexion()
         st.sidebar.success("✅ Connexion réussie !")
     except Exception as e:
-        st.sidebar.error(f"❌ Erreur de connexion : {e}")
+        st.sidebar.error(f"❌ Connexion impossible : {message_erreur(e)}")
 
 st.sidebar.header("2. Sources de données")
-chemin_fichier = st.sidebar.text_input("Chemin du fichier Excel", etl.FICHIER_DEFAUT)
+chemin_fichier = st.sidebar.text_input("Chemin du fichier source (Projet11.xlsx)",
+                                       etl.FICHIER_DEFAUT)
 
-# --- Organisation en Onglets ---
-onglet_dashboard, onglet_olap, onglet_etl, onglet_auto, onglet_ml = st.tabs(
-    ["📊 Tableau de bord", "🧊 Analyse OLAP", "🔄 ETL", "🤖 Automatisation", "🔮 Prévision (Bonus)"]
-)
 
-# 1. Onglet Tableau de bord
-with onglet_dashboard:
-    st.info("💡 Le tableau de bord se chargera ici. (Assurez-vous d'avoir lancé l'ETL).")
-    if st.button("Afficher / Actualiser le tableau de bord"):
+# ---------------------------------------------------------------- Utilitaires
+@st.cache_data(show_spinner=False)
+def lire_excel(chemin, horodatage):
+    return pd.read_excel(chemin, sheet_name=None)
+
+
+def fermer_olap():
+    moteur = st.session_state.pop("moteur_olap", None)
+    if moteur:
+        moteur.fermer()
+
+
+def invalider_resultats():
+    """Après un nouvel ETL, les résultats déjà chargés sont périmés."""
+    fermer_olap()
+    for cle in ("df_dash", "df_olap", "vue"):
+        st.session_state.pop(cle, None)
+
+
+def executer_etl(barre, journal):
+    """Lance l'ETL en alimentant la barre de progression et le journal."""
+    lignes, debut = [], time.perf_counter()
+
+    def ecrire(texte):
+        lignes.append(f"[{time.strftime('%H:%M:%S')}] {texte}")
+        journal.code("\n".join(lignes), language=None)
+
+    def rapport(pourcentage, texte):
+        barre.progress(pourcentage)
+        ecrire(texte)
+
+    bilan, erreur = None, None
+    try:
+        bilan = etl.lancer_etl(chemin_fichier, params_bd, rapport=rapport)
+        invalider_resultats()
+    except Exception as e:
+        erreur = message_erreur(e)
+        ecrire(f"ERREUR : {erreur}")
+        ecrire("Transaction annulée : l'entrepôt est resté inchangé.")
+    st.session_state.setdefault("historique", []).append({
+        "Date": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+        "Statut": "Succès" if erreur is None else "Échec",
+        "Films chargés": bilan["films"] if bilan else None,
+        "Durée (s)": round(time.perf_counter() - debut, 2),
+        "Détail": erreur or "",
+    })
+    return bilan, erreur
+
+
+# --------------------------------------------------------------- Opérations OLAP
+def appliquer(operation, *arguments):
+    """Callback : applique une opération OLAP à la vue courante."""
+    try:
+        st.session_state["vue"] = operation(st.session_state["vue"], *arguments)
+        st.session_state["olap_alerte"] = None
+    except ValueError as e:
+        st.session_state["olap_alerte"] = str(e)
+
+
+def reinitialiser_vue():
+    st.session_state["vue"] = olap.VueOlap()
+    st.session_state["olap_alerte"] = None
+
+
+def afficher_olap():
+    df, vue = st.session_state["df_olap"], st.session_state["vue"]
+    st.info(st.session_state["olap_info"])
+    if st.session_state.get("olap_alerte"):
+        st.warning(st.session_state["olap_alerte"])
+
+    gauche, droite = st.columns(2)
+    mesure = gauche.selectbox("Mesure", list(olap.MESURES), key="olap_mesure")
+    colonne = droite.selectbox("Niveau en colonnes (tableau croisé)",
+                               ["(aucun)"] + olap.NIVEAUX, key="olap_col")
+    colonnes = () if colonne == "(aucun)" or colonne in vue.lignes else (colonne,)
+    vue = replace(vue, mesure=mesure, colonnes=colonnes)
+    st.session_state["vue"] = vue
+
+    st.markdown("**Roll-up / Drill-down** (naviguer dans la hiérarchie)")
+    c1, c2, c3 = st.columns([2, 1, 1])
+    dimension = c1.selectbox("Dimension", list(olap.DIMENSIONS), key="olap_dim")
+    c2.button("⬇️ Drill-down", on_click=appliquer,
+              args=(olap.drill_down, dimension), use_container_width=True)
+    c3.button("⬆️ Roll-up", on_click=appliquer,
+              args=(olap.roll_up, dimension), use_container_width=True)
+
+    st.markdown("**Slice** (une valeur) et **Dice** (plusieurs valeurs)")
+    s1, s2, s3 = st.columns([2, 2, 1])
+    niveau_s = s1.selectbox("Niveau (slice)", olap.NIVEAUX, key="slice_niveau")
+    valeur_s = s2.selectbox("Valeur", sorted(df[niveau_s].dropna().unique()),
+                            key="slice_valeur")
+    s3.button("Slice", on_click=appliquer, use_container_width=True,
+              args=(olap.slice_, niveau_s, valeur_s))
+    d1, d2, d3 = st.columns([2, 2, 1])
+    niveau_d = d1.selectbox("Niveau (dice)", olap.NIVEAUX, key="dice_niveau")
+    valeurs_d = d2.multiselect("Valeurs", sorted(df[niveau_d].dropna().unique()),
+                               key="dice_valeurs")
+    d3.button("Dice", on_click=appliquer, use_container_width=True,
+              args=(olap.dice, {niveau_d: valeurs_d}))
+
+    r1, r2, r3 = st.columns([2, 1, 1])
+    if vue.filtres:
+        retrait = r1.selectbox("Filtre à retirer", list(vue.filtres), key="olap_retrait")
+        r2.button("Retirer le filtre", on_click=appliquer, use_container_width=True,
+                  args=(olap.retirer_filtre, retrait))
+    r3.button("Réinitialiser la vue", on_click=reinitialiser_vue,
+              use_container_width=True)
+
+    filtres = "; ".join(f"{n} = {', '.join(map(str, v))}" for n, v in vue.filtres.items())
+    st.caption(f"Mesure : {mesure} | Lignes : {' > '.join(vue.lignes) or '(total)'} | "
+               f"Colonnes : {', '.join(vue.colonnes) or '(aucune)'} | "
+               f"Filtres : {filtres or '(aucun)'}")
+    try:
+        resultat = olap.tableau_croise(st.session_state["moteur_olap"], vue)
+        st.dataframe(resultat, use_container_width=True)
+        st.download_button("⬇️ Exporter en CSV", resultat.to_csv().encode("utf-8-sig"),
+                           "analyse_olap.csv", "text/csv")
+    except Exception as e:
+        st.error(f"Erreur lors du calcul OLAP : {message_erreur(e)}")
+
+
+# ------------------------------------------------------------------- Onglets
+(onglet_sources, onglet_etl, onglet_dashboard,
+ onglet_olap, onglet_auto, onglet_ml) = st.tabs(
+    ["📁 Sources", "🔄 ETL", "📊 Tableau de bord", "🧊 Analyse OLAP",
+     "🤖 Automatisation", "🔮 Prévision (Bonus)"])
+
+# Sources de données
+with onglet_sources:
+    st.header("Sources de données")
+    if not os.path.isfile(chemin_fichier):
+        st.error(f"Fichier introuvable : `{chemin_fichier}`. "
+                 "Corrigez le chemin dans la barre latérale.")
+    else:
         try:
-            df = tableau_de_bord.charger_donnees(params_bd)
-            tableau_de_bord.afficher_tableau(df)
+            feuilles = lire_excel(chemin_fichier, os.path.getmtime(chemin_fichier))
+            for nom, feuille in feuilles.items():
+                st.subheader(f"Feuille « {nom} »")
+                st.caption(f"{feuille.shape[0]} lignes × {feuille.shape[1]} colonnes")
+                st.dataframe(feuille.head(10), hide_index=True)
         except Exception as e:
-            st.error(f"Erreur lors du chargement des données : {e}")
+            st.error(f"Lecture impossible : {message_erreur(e)}")
 
-# 2. Onglet OLAP
-with onglet_olap:
-    st.header("Analyse OLAP (Moteur Pandas)")
-    
-    if st.button("Initialiser le cube OLAP"):
-        with st.spinner("Chargement des données..."):
-            try:
-                df_olap = olap.charger_donnees(params_bd)
-                moteur, message = olap.creer_moteur(df_olap, prefere="pandas")
-                st.session_state['moteur_olap'] = moteur
-                st.success("Cube OLAP initialisé avec succès !")
-            except Exception as e:
-                st.error(f"Erreur OLAP : {e}")
-                
-    if 'moteur_olap' in st.session_state:
-        st.subheader("Opérations")
-        col1, col2 = st.columns(2)
-        
-        mesure = col1.selectbox("Mesure", list(olap.MESURES.keys()))
-        dim_nom = col2.selectbox("Dimension (lignes)", list(olap.DIMENSIONS.keys()))
-        
-        if st.button("Générer le tableau croisé"):
-            try:
-                niveau = olap.DIMENSIONS[dim_nom][0] 
-                vue = olap.VueOlap(mesure=mesure, lignes=(niveau,))
-                res = olap.tableau_croise(st.session_state['moteur_olap'], vue)
-                st.dataframe(res, use_container_width=True)
-            except Exception as e:
-                st.error(f"Erreur lors du calcul OLAP : {e}")
-
-# 3. Onglet ETL
+# ETL
 with onglet_etl:
-    st.header("Processus ETL")
-    st.write(f"Fichier source configuré : `{chemin_fichier}`")
-    
-    if st.button("Lancer l'ETL (pygrametl)"):
-        barre = st.progress(0)
-        statut = st.empty()
-        try:
-            statut.text("Extraction et transformation en cours...")
-            barre.progress(30)
-            
-            resultat = etl.lancer_etl(chemin_fichier, params_bd)
-            
-            barre.progress(100)
-            statut.text("ETL terminé avec succès !")
+    st.header("Processus ETL (pygrametl)")
+    st.write(f"Source : `{chemin_fichier}`")
+    if st.button("Lancer l'ETL"):
+        barre, journal = st.progress(0), st.empty()
+        bilan, erreur = executer_etl(barre, journal)
+        if erreur:
+            st.error(f"Échec de l'ETL : {erreur}")
+        else:
             st.success("Données chargées dans PostgreSQL.")
-            st.json(resultat)
-        except Exception as e:
-            barre.progress(100)
-            st.error(f"Échec de l'ETL : {e}")
+            m = st.columns(5)
+            m[0].metric("Films", bilan["films"])
+            m[1].metric("Budget total", f"{bilan['budget_total'] / 1e9:,.2f} Md $")
+            m[2].metric("Recettes totales", f"{bilan['recettes_totales'] / 1e9:,.2f} Md $")
+            m[3].metric("Oscars", bilan["oscars"])
+            m[4].metric("Durée", f"{bilan['duree_s']} s")
+    if st.session_state.get("historique"):
+        st.subheader("Historique des exécutions")
+        st.dataframe(pd.DataFrame(st.session_state["historique"]).iloc[::-1],
+                     hide_index=True)
 
-# 4. Onglet Automatisation
+# Automatisation (placée avant le tableau de bord pour l'actualiser dans le même passage)
 with onglet_auto:
     st.header("Exécuter tout le processus")
-    st.write("Cette action va : Tester la connexion, lancer l'ETL, et préparer le tableau de bord.")
-    
+    st.write("Enchaîne : 1) test de connexion, 2) ETL, 3) actualisation du tableau de bord.")
     if st.button("▶️ Exécuter tout le processus"):
+        barre, journal = st.progress(0), st.empty()
         try:
-            with st.spinner("Exécution en cours..."):
-                conn = psycopg2.connect(client_encoding="utf8", **params_bd)
-                conn.close()
-                etl.lancer_etl(chemin_fichier, params_bd)
-                st.success("✅ Processus complet terminé avec succès ! Allez dans l'onglet Tableau de bord pour voir les résultats actualisés.")
+            tester_connexion()
         except Exception as e:
-            st.error(f"Erreur durant le processus : {e}")
+            st.error(f"Étape 1/3 en échec (connexion) : {message_erreur(e)}")
+        else:
+            st.success("Étape 1/3 : connexion réussie.")
+            bilan, erreur = executer_etl(barre, journal)
+            if erreur:
+                st.error(f"Étape 2/3 en échec (ETL) : {erreur}")
+            else:
+                st.success(f"Étape 2/3 : ETL terminé ({bilan['films']} films, "
+                           f"{bilan['duree_s']} s).")
+                try:
+                    st.session_state["df_dash"] = tableau_de_bord.charger_donnees(params_bd)
+                    st.success("Étape 3/3 : tableau de bord actualisé. "
+                               "Ouvrez l'onglet « Tableau de bord ».")
+                except Exception as e:
+                    st.error(f"Étape 3/3 en échec : {message_erreur(e)}")
 
-# 5. Onglet Machine Learning (Bonus)
+# Tableau de bord
+with onglet_dashboard:
+    if st.button("Afficher / Actualiser le tableau de bord"):
+        try:
+            st.session_state["df_dash"] = tableau_de_bord.charger_donnees(params_bd)
+        except Exception as e:
+            st.error(f"Erreur lors du chargement des données : {message_erreur(e)}")
+    if "df_dash" in st.session_state:
+        if st.session_state["df_dash"].empty:
+            st.warning("L'entrepôt est vide : lancez d'abord l'ETL.")
+        else:
+            tableau_de_bord.afficher_tableau(st.session_state["df_dash"])
+    else:
+        st.info("Cliquez sur le bouton pour charger le tableau de bord "
+                "(l'ETL doit avoir été exécuté).")
+
+# Analyse OLAP
+with onglet_olap:
+    st.header("Analyse OLAP")
+    moteur_choisi = st.radio("Moteur", ["atoti", "pandas"], horizontal=True,
+                             help="Atoti bascule automatiquement sur Pandas s'il ne démarre pas.")
+    if st.button("Initialiser le cube OLAP"):
+        try:
+            with st.spinner("Chargement du cube..."):
+                fermer_olap()
+                df_olap = olap.charger_donnees(params_bd)
+                moteur, message = olap.creer_moteur(df_olap, prefere=moteur_choisi)
+                st.session_state.update(df_olap=df_olap, moteur_olap=moteur,
+                                        olap_info=message, vue=olap.VueOlap(),
+                                        olap_alerte=None)
+        except Exception as e:
+            st.error(f"Erreur OLAP : {message_erreur(e)}")
+    if "moteur_olap" in st.session_state:
+        afficher_olap()
+
+# Prévision (bonus)
 with onglet_ml:
-    st.header("🔮 Prévision des recettes (Machine Learning)")
-    st.write("Ce module utilise une régression linéaire pour prévoir les recettes d'un film en fonction de son budget.")
-    
+    st.header("🔮 Prévision des recettes (régression linéaire)")
+    st.write("Le modèle prévoit les recettes d'un film à partir de son budget.")
     if st.button("Entraîner le modèle"):
         try:
-            with st.spinner("Entraînement du modèle en cours..."):
-                df = tableau_de_bord.charger_donnees(params_bd)
-                
-                # On récupère les variables depuis ml.py
-                modele, resultats, mse, r2, donnees_brutes = ml.entrainer_modele(df)
-                st.success(f"Modèle entraîné avec succès ! (R² = {float(r2):.2f})")
-                st.info(f"Le modèle explique {float(r2)*100:.1f}% de la variance des recettes.")
-                st.subheader("Valeurs réelles vs Valeurs prévues")
-                
-                # C'est ici qu'était l'erreur, on utilise bien "resultats"
-                fig = px.scatter(resultats, x="Budget", y="Recettes réelles", 
-                                 color_discrete_sequence=['blue'], opacity=0.6, 
-                                 title="Prévision des recettes par rapport au budget")
-                                 
-                fig.add_scatter(x=resultats["Budget"], y=resultats["Recettes prévues"], 
-                                mode='markers', marker=dict(color='red', symbol='x'), name="Prédictions du modèle")
-                
-                st.plotly_chart(fig, use_container_width=True)
-                
+            with st.spinner("Entraînement en cours..."):
+                st.session_state["ml"] = ml.entrainer_modele(
+                    tableau_de_bord.charger_donnees(params_bd))
         except Exception as e:
-            st.error(f"Erreur lors de l'entraînement : {e}")
+            st.error(f"Erreur lors de l'entraînement : {message_erreur(e)}")
+    if "ml" in st.session_state:
+        modele, resultats, mse, r2, donnees = st.session_state["ml"]
+        m = st.columns(3)
+        m[0].metric("R² (jeu de test)", f"{float(r2):.2f}")
+        m[1].metric("RMSE", f"{mse ** 0.5 / 1e6:,.0f} M$")
+        m[2].metric("Films utilisés", len(donnees))
+        st.info(f"Le modèle explique {float(r2) * 100:.1f} % de la variance des recettes : "
+                f"1 $ de budget supplémentaire est associé à {modele.coef_[0]:.2f} $ "
+                "de recettes en plus.")
+        st.subheader("Valeurs réelles vs valeurs prévues")
+        figure = px.scatter(resultats, x="Budget", y="Recettes réelles",
+                            color_discrete_sequence=["blue"], opacity=0.6,
+                            title="Prévision des recettes par rapport au budget")
+        figure.add_scatter(x=resultats["Budget"], y=resultats["Recettes prévues"],
+                           mode="markers", marker=dict(color="red", symbol="x"),
+                           name="Prédictions du modèle")
+        st.plotly_chart(figure, use_container_width=True)
+        budget = st.number_input("Estimer les recettes pour un budget (en M$)",
+                                 1, 1000, 100, step=10)
+        prevision = modele.predict(pd.DataFrame({"budget_usd": [budget * 1e6]}))[0]
+        st.metric("Recettes prévues", f"{prevision / 1e6:,.0f} M$")

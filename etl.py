@@ -3,6 +3,7 @@ import argparse
 import getpass
 import itertools
 import os
+import time
 
 import pandas as pd
 import psycopg2
@@ -171,15 +172,34 @@ def controler(entrepot, films):
     return dict(zip(["films", "budget_total", "recettes_totales", "oscars"], obtenu))
 
 
-def lancer_etl(chemin, parametres):
-    """Exécute tout l'ETL. Réutilisable depuis l'interface Streamlit."""
-    donnees = transformer(*extraire(chemin))
+def lancer_etl(chemin, parametres, rapport=None):
+    """Exécute tout l'ETL. Réutilisable depuis l'interface Streamlit.
+
+    `rapport(pourcentage, message)` (facultatif) permet de suivre l'avancement.
+    """
+    def etape(pourcentage, message):
+        if rapport:
+            rapport(pourcentage, message)
+
+    debut = time.perf_counter()
+    etape(5, f"Lecture du fichier Excel : {chemin}")
+    sources = extraire(chemin)
+    etape(25, f"Feuilles lues : Films ({len(sources[0])} lignes), "
+              f"Genre ({len(sources[1])}), Certificate ({len(sources[2])})")
+    donnees = transformer(*sources)
+    etape(45, "Transformation et contrôles qualité réussis")
+    etape(50, "Connexion à PostgreSQL")
     connexion = psycopg2.connect(options="-c search_path=dw",
                                  client_encoding="utf8", **parametres)
     try:
+        etape(60, "Chargement des dimensions et de la table des faits (pygrametl)")
         entrepot = charger(connexion, *donnees)
+        etape(85, "Contrôle de cohérence entre l'entrepôt et la source")
         bilan = controler(entrepot, donnees[0])
         entrepot.commit()
+        bilan["duree_s"] = round(time.perf_counter() - debut, 2)
+        etape(100, f"Transaction validée : {bilan['films']} films chargés "
+                   f"en {bilan['duree_s']} s")
         return bilan
     except Exception:
         connexion.rollback()   # en cas d'erreur, la base reste inchangée
@@ -203,7 +223,8 @@ if __name__ == "__main__":
     print("ETL en cours...")
     resultat = lancer_etl(a.fichier, {
         "host": a.hote, "port": a.port, "dbname": a.base,
-        "user": a.utilisateur, "password": mot_de_passe})
+        "user": a.utilisateur, "password": mot_de_passe},
+        rapport=lambda p, m: print(f"  [{p:3d} %] {m}"))
     print("ETL terminé avec succès.")
     for nom, v in resultat.items():
         print(f"  {nom} : {v}")
