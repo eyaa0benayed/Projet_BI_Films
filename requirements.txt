@@ -1,0 +1,8 @@
+streamlit
+pandas
+plotly
+psycopg2-binary
+pygrametl
+atoti
+openpyxl
+scikit-learn
