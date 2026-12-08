@@ -68,7 +68,10 @@ def lire_excel(chemin, horodatage):
 def fermer_olap():
     moteur = st.session_state.pop("moteur_olap", None)
     if moteur:
-        moteur.fermer()
+        try:
+            moteur.fermer()
+        except Exception:
+            pass   # le serveur atoti est peut-être déjà arrêté
 
 
 def invalider_resultats():
@@ -109,18 +112,49 @@ def executer_etl(barre, journal):
 
 
 # --------------------------------------------------------------- Opérations OLAP
-def appliquer(operation, *arguments):
-    """Callback : applique une opération OLAP à la vue courante."""
+# Les callbacks lisent les widgets dans st.session_state (et non dans des
+# arguments figés à l'affichage) : l'opération porte toujours sur ce que
+# l'utilisateur voit à l'écran.
+def appliquer(libelle, operation, *arguments):
+    """Applique une opération OLAP à la vue courante et mémorise le résultat."""
     try:
         st.session_state["vue"] = operation(st.session_state["vue"], *arguments)
         st.session_state["olap_alerte"] = None
+        st.session_state["olap_dernier"] = f"✅ {libelle} appliqué."
     except ValueError as e:
         st.session_state["olap_alerte"] = str(e)
+        st.session_state["olap_dernier"] = None
+
+
+def action_drill_down():
+    appliquer("Drill-down", olap.drill_down, st.session_state["olap_dim"])
+
+
+def action_roll_up():
+    appliquer("Roll-up", olap.roll_up, st.session_state["olap_dim"])
+
+
+def action_slice():
+    niveau = st.session_state["slice_niveau"]
+    appliquer(f"Slice sur « {niveau} »", olap.slice_, niveau,
+              st.session_state[f"slice_valeur_{niveau}"])
+
+
+def action_dice():
+    niveau = st.session_state["dice_niveau"]
+    appliquer(f"Dice sur « {niveau} »", olap.dice,
+              {niveau: st.session_state[f"dice_valeurs_{niveau}"]})
+
+
+def action_retirer():
+    cle = "retrait_" + "|".join(st.session_state["vue"].filtres)
+    appliquer("Retrait du filtre", olap.retirer_filtre, st.session_state[cle])
 
 
 def reinitialiser_vue():
     st.session_state["vue"] = olap.VueOlap()
     st.session_state["olap_alerte"] = None
+    st.session_state["olap_dernier"] = "✅ Vue réinitialisée."
 
 
 def afficher_olap():
@@ -139,31 +173,28 @@ def afficher_olap():
 
     st.markdown("**Roll-up / Drill-down** (naviguer dans la hiérarchie)")
     c1, c2, c3 = st.columns([2, 1, 1])
-    dimension = c1.selectbox("Dimension", list(olap.DIMENSIONS), key="olap_dim")
-    c2.button("⬇️ Drill-down", on_click=appliquer,
-              args=(olap.drill_down, dimension), use_container_width=True)
-    c3.button("⬆️ Roll-up", on_click=appliquer,
-              args=(olap.roll_up, dimension), use_container_width=True)
+    c1.selectbox("Dimension", list(olap.DIMENSIONS), key="olap_dim")
+    c2.button("⬇️ Drill-down", on_click=action_drill_down, use_container_width=True)
+    c3.button("⬆️ Roll-up", on_click=action_roll_up, use_container_width=True)
 
     st.markdown("**Slice** (une valeur) et **Dice** (plusieurs valeurs)")
     s1, s2, s3 = st.columns([2, 2, 1])
     niveau_s = s1.selectbox("Niveau (slice)", olap.NIVEAUX, key="slice_niveau")
-    valeur_s = s2.selectbox("Valeur", sorted(df[niveau_s].dropna().unique()),
-                            key="slice_valeur")
-    s3.button("Slice", on_click=appliquer, use_container_width=True,
-              args=(olap.slice_, niveau_s, valeur_s))
+    s2.selectbox("Valeur", sorted(df[niveau_s].dropna().unique()),
+                 key=f"slice_valeur_{niveau_s}")
+    s3.button("Slice", on_click=action_slice, use_container_width=True)
     d1, d2, d3 = st.columns([2, 2, 1])
     niveau_d = d1.selectbox("Niveau (dice)", olap.NIVEAUX, key="dice_niveau")
-    valeurs_d = d2.multiselect("Valeurs", sorted(df[niveau_d].dropna().unique()),
-                               key="dice_valeurs")
-    d3.button("Dice", on_click=appliquer, use_container_width=True,
-              args=(olap.dice, {niveau_d: valeurs_d}))
+    d2.multiselect("Valeurs", sorted(df[niveau_d].dropna().unique()),
+                   key=f"dice_valeurs_{niveau_d}")
+    d3.button("Dice", on_click=action_dice, use_container_width=True)
 
     r1, r2, r3 = st.columns([2, 1, 1])
     if vue.filtres:
-        retrait = r1.selectbox("Filtre à retirer", list(vue.filtres), key="olap_retrait")
-        r2.button("Retirer le filtre", on_click=appliquer, use_container_width=True,
-                  args=(olap.retirer_filtre, retrait))
+        r1.selectbox("Filtre à retirer", list(vue.filtres),
+                     key="retrait_" + "|".join(vue.filtres))
+        r2.button("Retirer le filtre", on_click=action_retirer,
+                  use_container_width=True)
     r3.button("Réinitialiser la vue", on_click=reinitialiser_vue,
               use_container_width=True)
 
@@ -171,12 +202,27 @@ def afficher_olap():
     st.caption(f"Mesure : {mesure} | Lignes : {' > '.join(vue.lignes) or '(total)'} | "
                f"Colonnes : {', '.join(vue.colonnes) or '(aucune)'} | "
                f"Filtres : {filtres or '(aucun)'}")
+    if st.session_state.get("olap_dernier"):
+        st.caption(f"Dernière opération : {st.session_state['olap_dernier']}")
     try:
         resultat = olap.tableau_croise(st.session_state["moteur_olap"], vue)
         st.dataframe(resultat, use_container_width=True)
         st.download_button("⬇️ Exporter en CSV", resultat.to_csv().encode("utf-8-sig"),
                            "analyse_olap.csv", "text/csv")
     except Exception as e:
+        moteur = st.session_state["moteur_olap"]
+        if moteur.nom == "atoti":
+            # Le serveur atoti ne répond plus : repli automatique sur pandas
+            try:
+                moteur.fermer()
+            except Exception:
+                pass
+            st.session_state["moteur_olap"] = olap.MoteurPandas(df)
+            st.session_state["olap_info"] = (
+                f"Le cube atoti ne répond plus ({type(e).__name__}) : bascule "
+                "automatique sur pandas. Cliquez sur « Initialiser le cube OLAP » "
+                "pour relancer atoti.")
+            st.rerun()
         st.error(f"Erreur lors du calcul OLAP : {message_erreur(e)}")
 
 
@@ -278,7 +324,7 @@ with onglet_olap:
                 moteur, message = olap.creer_moteur(df_olap, prefere=moteur_choisi)
                 st.session_state.update(df_olap=df_olap, moteur_olap=moteur,
                                         olap_info=message, vue=olap.VueOlap(),
-                                        olap_alerte=None)
+                                        olap_alerte=None, olap_dernier=None)
         except Exception as e:
             st.error(f"Erreur OLAP : {message_erreur(e)}")
     if "moteur_olap" in st.session_state:
